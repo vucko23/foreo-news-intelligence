@@ -8,7 +8,15 @@ ARTICLE_COLUMNS = {
     "sentiment_label": "TEXT",
     "sentiment_score": "REAL",
     "sentiment_rationale": "TEXT",
-    "business_insights": "TEXT"
+    "business_insights": "TEXT",
+    "product_mentions": "TEXT",
+    "relevance_score": "REAL",
+    "impact_category": "TEXT",
+    "impact_rationale": "TEXT",
+    "opportunity_score": "REAL",
+    "risk_score": "REAL",
+    "theme_cluster": "TEXT",
+    "article_embedding": "TEXT"
 }
 
 

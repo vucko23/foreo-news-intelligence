@@ -73,10 +73,6 @@ def _create_browser(playwright, headless=True):
     )
 
     return browser, context, page
-```
-
-
-
 def _safe_text(locator):
     try:
         if locator.count() > 0:

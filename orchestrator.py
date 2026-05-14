@@ -1,6 +1,7 @@
 import os
 import logging
-import importlib
+import importlib.util
+import sys
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -12,7 +13,11 @@ import argparse
 # CONFIG
 # =========================================================
 
-SCRAPERS_FOLDER = "scrapers"
+SCRAPER_FOLDERS = [
+    "harsh_scrapers",
+    "jelena_scrapers",
+    "jakub_scrapers",
+]
 
 MAX_WORKERS = 5
 
@@ -98,38 +103,77 @@ logger = logging.getLogger(__name__)
 def load_scrapers():
     scrapers = []
 
-    for file in os.listdir(SCRAPERS_FOLDER):
+    for folder in SCRAPER_FOLDERS:
 
-        if not file.endswith(".py"):
+        if not os.path.isdir(folder):
+            logger.warning(f"Scraper folder not found: {folder}")
             continue
 
-        if file == "__init__.py":
-            continue
+        for file in sorted(os.listdir(folder)):
 
-        module_name = file[:-3]
-        module_path = f"{SCRAPERS_FOLDER}.{module_name}"
-
-        try:
-            module = importlib.import_module(module_path)
-
-            if not hasattr(module, "scrape"):
-                logger.warning(f"{module_name} skipped (missing scrape function)")
+            if not file.endswith(".py"):
                 continue
 
-            config = getattr(module, "DEFAULT_CONFIG", {})
+            if file == "__init__.py":
+                continue
 
-            scrapers.append({
-                "name": module_name,
-                "scrape": module.scrape,
-                "config": config
-            })
+            module_name = file[:-3]
+            scraper_name = f"{folder}/{module_name}"
+            scraper_path = os.path.join(folder, file)
 
-            logger.info(f"Loaded scraper: {module_name}")
+            try:
+                module = load_scraper_module(
+                    folder,
+                    module_name,
+                    scraper_path
+                )
 
-        except Exception as e:
-            logger.exception(f"Failed loading scraper {module_name}: {e}")
+                if not hasattr(module, "scrape"):
+                    logger.warning(f"{scraper_name} skipped (missing scrape function)")
+                    continue
+
+                config = getattr(module, "DEFAULT_CONFIG", {})
+
+                scrapers.append({
+                    "name": scraper_name,
+                    "folder": folder,
+                    "module": module_name,
+                    "scrape": module.scrape,
+                    "config": config
+                })
+
+                logger.info(f"Loaded scraper: {scraper_name}")
+
+            except Exception as e:
+                logger.exception(f"Failed loading scraper {scraper_name}: {e}")
 
     return scrapers
+
+
+def load_scraper_module(folder, module_name, scraper_path):
+    safe_folder = sanitize_module_part(folder)
+    safe_module = sanitize_module_part(module_name)
+    import_name = f"dynamic_scrapers.{safe_folder}.{safe_module}"
+
+    spec = importlib.util.spec_from_file_location(
+        import_name,
+        scraper_path
+    )
+
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not create import spec for {scraper_path}")
+
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[import_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def sanitize_module_part(value):
+    return "".join(
+        character if character.isalnum() else "_"
+        for character in value
+    )
 
 
 # =========================================================

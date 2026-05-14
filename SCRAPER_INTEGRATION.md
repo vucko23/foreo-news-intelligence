@@ -2,30 +2,32 @@
 
 This guide is for teammates who are building additional scrapers that should run with `orchestrator.py`.
 
-The orchestrator automatically scans the `scrapers/` folder, imports every `.py` file, and runs files that expose a public `scrape` function.
+The orchestrator automatically scans the team scraper folders, imports every `.py` file, and runs files that expose a public `scrape` function.
 
 ## Where To Put The File
 
 Put production-ready scrapers here:
 
 ```text
-scrapers/
+harsh_scrapers/
+jelena_scrapers/
+jakub_scrapers/
 ```
 
 Use this naming style:
 
 ```text
-scrapers/source_name.py
+team_scraper_folder/source_name.py
 ```
 
 Prefer lowercase names with underscores, for example:
 
 ```text
-scrapers/vogue_business.py
-scrapers/beauty_independent.py
+jelena_scrapers/vogue_business.py
+jakub_scrapers/beauty_independent.py
 ```
 
-Do not put unfinished scrapers in `scrapers/`, because the orchestrator will try to load them. Put drafts in `incomplete_scrappers/`.
+Do not put unfinished scrapers in any team scraper folder, because the orchestrator will try to load them. Put drafts in `incomplete_scrappers/`.
 
 ## Required Public Function
 
@@ -211,14 +213,14 @@ if __name__ == "__main__":
 Run:
 
 ```bash
-python3 scrapers/source_name.py
+python3 jelena_scrapers/source_name.py
 ```
 
 ## Orchestrator Compatibility Checklist
 
 Before sending a scraper for integration, confirm:
 
-- The file is in `scrapers/`.
+- The file is in `harsh_scrapers/`, `jelena_scrapers/`, or `jakub_scrapers/`.
 - The file has a public `scrape(start_date, end_date, **kwargs)` function.
 - The scraper returns `list[dict]`.
 - Every article has `source`, `title`, `url`, `published_date`, `author`, `content`, `summary`, `keywords`, and `scraped_at`.
@@ -236,12 +238,11 @@ No registration step is needed.
 
 When `python3 orchestrator.py` runs, it:
 
-1. Lists all `.py` files in `scrapers/`.
-2. Imports each file.
+1. Lists all `.py` files in `harsh_scrapers/`, `jelena_scrapers/`, and `jakub_scrapers/`.
+2. Imports each file by path.
 3. Skips files without a `scrape` function.
 4. Reads `DEFAULT_CONFIG` if present.
 5. Calls `scrape(start_date, end_date, **DEFAULT_CONFIG)`.
 6. Deduplicates by `url`.
 7. Inserts articles into `scraped_data.db`.
 8. Runs enrichment for summary, keywords, sentiment, and insights.
-

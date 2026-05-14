@@ -3,13 +3,15 @@ import json
 import sqlite3
 import subprocess
 import sys
+import re
+from collections import Counter
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from database.db import DB_NAME, init_db
-from enrichment import DEFAULT_OLLAMA_URL, article_text, load_env
+from enrichment import DEFAULT_OLLAMA_URL, article_text, get_ollama_embedding, load_env
 
 ROOT = Path(__file__).parent
 DB_PATH = ROOT / DB_NAME
@@ -29,6 +31,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/articles":
             self.send_json(get_articles(parse_qs(parsed.query)))
+            return
+
+        if parsed.path == "/api/sources":
+            self.send_json(get_sources(parse_qs(parsed.query)))
+            return
+
+        if parsed.path == "/api/intelligence":
+            self.send_json(get_intelligence(parse_qs(parsed.query)))
             return
 
         self.send_error(404)
@@ -177,7 +187,9 @@ def get_articles(query):
     where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = rows_to_dicts(conn.execute(f"""
         SELECT id, source, title, url, published_date, author, summary, keywords,
-               sentiment_label, sentiment_score, sentiment_rationale, business_insights
+               sentiment_label, sentiment_score, sentiment_rationale, business_insights,
+               product_mentions, relevance_score, impact_category, impact_rationale,
+               opportunity_score, risk_score, theme_cluster
         FROM articles
         {where_clause}
         ORDER BY date(published_date) DESC, id DESC
@@ -187,9 +199,86 @@ def get_articles(query):
     for row in rows:
         row["keywords"] = parse_json_list(row.get("keywords"))
         row["business_insights"] = parse_json_list(row.get("business_insights"))
+        row["product_mentions"] = parse_json_list(row.get("product_mentions"))
 
     conn.close()
     return {"articles": rows}
+
+
+def get_sources(query):
+    conn = connect()
+    where_clause, params = start_date_clause(query)
+
+    rows = rows_to_dicts(conn.execute(f"""
+        SELECT source, COUNT(*) AS count, AVG(COALESCE(sentiment_score, 0)) AS avg_sentiment
+        FROM articles
+        {where_clause}
+        GROUP BY source
+        ORDER BY source COLLATE NOCASE
+    """, params).fetchall())
+
+    conn.close()
+    return {"sources": rows}
+
+
+def get_intelligence(query):
+    conn = connect()
+    where_clause, params = start_date_clause(query)
+
+    rows = rows_to_dicts(conn.execute(f"""
+        SELECT id, source, title, url, published_date, summary, keywords,
+               sentiment_label, sentiment_score, product_mentions,
+               relevance_score, impact_category, opportunity_score,
+               risk_score, theme_cluster, business_insights
+        FROM articles
+        {where_clause}
+        ORDER BY date(published_date) DESC, id DESC
+    """, params).fetchall())
+    conn.close()
+
+    for row in rows:
+        row["keywords"] = parse_json_list(row.get("keywords"))
+        row["product_mentions"] = parse_json_list(row.get("product_mentions"))
+        row["business_insights"] = parse_json_list(row.get("business_insights"))
+        row["sentiment_score"] = row.get("sentiment_score") or 0
+        row["relevance_score"] = row.get("relevance_score") or 0
+        row["opportunity_score"] = row.get("opportunity_score") or 0
+        row["risk_score"] = row.get("risk_score") or 0
+
+    products = aggregate_products(rows)
+    themes = aggregate_field(rows, "theme_cluster")
+    impacts = aggregate_field(rows, "impact_category")
+    source_value = aggregate_source_value(rows)
+
+    opportunities = sorted(
+        [
+            row for row in rows
+            if row["opportunity_score"] >= 0.35
+            and row["relevance_score"] >= 0.2
+            and row.get("impact_category") != "low relevance"
+        ],
+        key=lambda row: (row["opportunity_score"], row["relevance_score"]),
+        reverse=True
+    )[:8]
+    risks = sorted(
+        [
+            row for row in rows
+            if row.get("impact_category") == "brand risk"
+            or (row["risk_score"] >= 0.25 and row["relevance_score"] >= 0.2)
+        ],
+        key=lambda row: (row["risk_score"], row["relevance_score"]),
+        reverse=True
+    )[:8]
+
+    return {
+        "products": products,
+        "themes": themes,
+        "impacts": impacts,
+        "source_value": source_value,
+        "opportunities": slim_articles(opportunities),
+        "risks": slim_articles(risks),
+        "brief": build_executive_brief(rows, opportunities, risks, products, themes)
+    }
 
 
 def answer_question(body):
@@ -201,34 +290,39 @@ def answer_question(body):
 
     conn = connect()
     params = []
-    clauses = ["(title LIKE ? OR content LIKE ? OR summary LIKE ? OR keywords LIKE ?)"]
-    terms = [term for term in question.split() if len(term) > 3][:6]
-    like_query = "%" + "%".join(terms or [question]) + "%"
-    params.extend([like_query, like_query, like_query, like_query])
+    clauses = []
 
     if start_date:
         clauses.append("date(published_date) >= date(?)")
         params.append(start_date)
 
+    where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = rows_to_dicts(conn.execute(f"""
-        SELECT id, source, title, url, published_date, content, summary, sentiment_label, sentiment_score
+        SELECT id, source, title, url, published_date, content, summary,
+               keywords, sentiment_label, sentiment_score, product_mentions,
+               relevance_score, impact_category, opportunity_score, risk_score,
+               theme_cluster, article_embedding
         FROM articles
-        WHERE {' AND '.join(clauses)}
+        {where_clause}
         ORDER BY date(published_date) DESC
-        LIMIT 8
+        LIMIT 250
     """, params).fetchall())
 
     if not rows:
         rows = rows_to_dicts(conn.execute("""
-            SELECT id, source, title, url, published_date, content, summary, sentiment_label, sentiment_score
+            SELECT id, source, title, url, published_date, content, summary,
+                   keywords, sentiment_label, sentiment_score, product_mentions,
+                   relevance_score, impact_category, opportunity_score, risk_score,
+                   theme_cluster, article_embedding
             FROM articles
             ORDER BY date(published_date) DESC
-            LIMIT 8
+            LIMIT 250
         """).fetchall())
 
     conn.close()
-
     env = load_env()
+    rows = rank_articles_for_question(question, rows, env)[:8]
+
     model = env.get("OLLAMA_MODEL", "").strip()
     if model:
         answer = ask_ollama(question, rows, model, env.get("OLLAMA_URL", DEFAULT_OLLAMA_URL).rstrip("/"))
@@ -289,9 +383,199 @@ def local_answer(question, rows):
         themes.append(f"- {row['title']} ({row['source']}): {summary}")
 
     return (
-        "Ollama is not configured, so this is a retrieval summary rather than a generated answer.\n"
+        "Ollama is not configured, so this is a semantic retrieval summary rather than a generated answer.\n"
         + "\n".join(themes)
     )
+
+
+def aggregate_products(rows):
+    products = {}
+    for row in rows:
+        for product in row["product_mentions"]:
+            current = products.setdefault(product, {
+                "product": product,
+                "count": 0,
+                "avg_sentiment": 0,
+                "avg_relevance": 0,
+                "opportunity": 0,
+                "risk": 0
+            })
+            current["count"] += 1
+            current["avg_sentiment"] += row["sentiment_score"]
+            current["avg_relevance"] += row["relevance_score"]
+            current["opportunity"] += row["opportunity_score"]
+            current["risk"] += row["risk_score"]
+
+    for product in products.values():
+        count = max(1, product["count"])
+        product["avg_sentiment"] = round(product["avg_sentiment"] / count, 3)
+        product["avg_relevance"] = round(product["avg_relevance"] / count, 3)
+        product["opportunity"] = round(product["opportunity"] / count, 3)
+        product["risk"] = round(product["risk"] / count, 3)
+
+    return sorted(products.values(), key=lambda item: item["count"], reverse=True)
+
+
+def aggregate_field(rows, field):
+    counter = Counter(row.get(field) or "Unclassified" for row in rows)
+    return [
+        {"label": label, "count": count}
+        for label, count in counter.most_common(12)
+    ]
+
+
+def aggregate_source_value(rows):
+    sources = {}
+    for row in rows:
+        current = sources.setdefault(row["source"], {
+            "source": row["source"],
+            "count": 0,
+            "avg_sentiment": 0,
+            "avg_relevance": 0,
+            "avg_opportunity": 0,
+            "avg_risk": 0,
+            "value_score": 0
+        })
+        current["count"] += 1
+        current["avg_sentiment"] += row["sentiment_score"]
+        current["avg_relevance"] += row["relevance_score"]
+        current["avg_opportunity"] += row["opportunity_score"]
+        current["avg_risk"] += row["risk_score"]
+
+    for source in sources.values():
+        count = max(1, source["count"])
+        source["avg_sentiment"] = round(source["avg_sentiment"] / count, 3)
+        source["avg_relevance"] = round(source["avg_relevance"] / count, 3)
+        source["avg_opportunity"] = round(source["avg_opportunity"] / count, 3)
+        source["avg_risk"] = round(source["avg_risk"] / count, 3)
+        source["value_score"] = round(
+            min(1.0, source["avg_relevance"] * 0.45 + source["avg_opportunity"] * 0.4 + min(0.15, source["count"] / 100)),
+            3
+        )
+
+    return sorted(sources.values(), key=lambda item: item["value_score"], reverse=True)[:12]
+
+
+def slim_articles(rows):
+    return [
+        {
+            "id": row["id"],
+            "source": row["source"],
+            "title": row["title"],
+            "url": row["url"],
+            "published_date": row["published_date"],
+            "summary": row.get("summary"),
+            "sentiment_label": row.get("sentiment_label"),
+            "sentiment_score": row.get("sentiment_score"),
+            "relevance_score": row.get("relevance_score"),
+            "opportunity_score": row.get("opportunity_score"),
+            "risk_score": row.get("risk_score"),
+            "impact_category": row.get("impact_category"),
+            "theme_cluster": row.get("theme_cluster"),
+            "product_mentions": row.get("product_mentions", []),
+            "business_insights": row.get("business_insights", [])
+        }
+        for row in rows
+    ]
+
+
+def build_executive_brief(rows, opportunities, risks, products, themes):
+    total = len(rows)
+    if total == 0:
+        return {
+            "headline": "No matching coverage found for the selected date range.",
+            "bullets": [],
+            "actions": []
+        }
+
+    positive = sum(1 for row in rows if row.get("sentiment_label") == "positive")
+    top_product = products[0]["product"] if products else "FOREO"
+    top_theme = themes[0]["label"] if themes else "General Coverage"
+
+    bullets = [
+        f"{total} articles match the selected period, with {positive} positive articles.",
+        f"Top tracked product signal: {top_product}.",
+        f"Dominant coverage theme: {top_theme}.",
+    ]
+
+    if opportunities:
+        bullets.append(f"Strongest opportunity: {opportunities[0]['title']} from {opportunities[0]['source']}.")
+    if risks:
+        bullets.append(f"Highest risk item: {risks[0]['title']} from {risks[0]['source']}.")
+
+    actions = [
+        "Prioritize high-opportunity articles for PR amplification and retailer support.",
+        "Review high-risk articles for claim, pricing, or reputation follow-up.",
+        "Compare product mentions against active campaigns to see where coverage is underdeveloped."
+    ]
+
+    return {
+        "headline": f"{top_theme} is the leading coverage pattern, with {top_product} as the strongest product signal.",
+        "bullets": bullets,
+        "actions": actions
+    }
+
+
+def rank_articles_for_question(question, rows, env=None):
+    query_terms = set(tokenize(question))
+    query_embedding = []
+    env = env or {}
+    embedding_model = env.get("OLLAMA_EMBEDDING_MODEL", "").strip()
+    if embedding_model:
+        try:
+            query_embedding = get_ollama_embedding(
+                question,
+                embedding_model,
+                env.get("OLLAMA_URL", DEFAULT_OLLAMA_URL).rstrip("/")
+            )
+        except Exception:
+            query_embedding = []
+
+    for row in rows:
+        searchable = " ".join([
+            row.get("title") or "",
+            row.get("summary") or "",
+            row.get("content") or "",
+            row.get("keywords") or "",
+            row.get("product_mentions") or "",
+            row.get("impact_category") or "",
+            row.get("theme_cluster") or ""
+        ])
+        text_terms = set(tokenize(searchable))
+        overlap = len(query_terms & text_terms)
+        row_embedding = parse_json_list(row.get("article_embedding"))
+        embedding_score = cosine_similarity(query_embedding, row_embedding) if query_embedding and row_embedding else 0
+        row["_rank"] = (
+            embedding_score * 0.55
+            + overlap * 0.25
+            + (row.get("relevance_score") or 0) * 0.1
+            + abs(row.get("sentiment_score") or 0) * 0.1
+            + (row.get("opportunity_score") or 0) * 0.05
+            + (row.get("risk_score") or 0) * 0.05
+        )
+
+    return sorted(rows, key=lambda row: row["_rank"], reverse=True)
+
+
+def tokenize(value):
+    return [
+        token for token in re.findall(r"[a-zA-Z][a-zA-Z'-]+", str(value).lower())
+        if len(token) > 2
+    ]
+
+
+def cosine_similarity(left, right):
+    if not left or not right or len(left) != len(right):
+        return 0
+
+    dot = sum(a * b for a, b in zip(left, right))
+    left_norm = sum(a * a for a in left) ** 0.5
+    right_norm = sum(b * b for b in right) ** 0.5
+
+    if left_norm == 0 or right_norm == 0:
+        return 0
+
+    return dot / (left_norm * right_norm)
 
 
 def run_orchestrator(body):
@@ -383,7 +667,7 @@ HTML = r"""<!doctype html>
     main { padding: 22px 28px 40px; }
     .controls, .grid, .split, .kpis { display: grid; gap: 14px; }
     .controls {
-      grid-template-columns: 180px minmax(220px, 1fr) 150px 150px 140px;
+      grid-template-columns: 180px minmax(220px, 1fr) 150px 140px;
       align-items: end;
     }
     label { display: grid; gap: 6px; font-size: 12px; color: var(--muted); font-weight: 700; }
@@ -430,12 +714,23 @@ HTML = r"""<!doctype html>
     .tag-negative { color: var(--bad); }
     .tag-neutral, .tag-unscored { color: var(--neutral); }
     .query-box { display: grid; grid-template-columns: 1fr 130px; gap: 10px; }
+    .article-tools { display: grid; grid-template-columns: 220px minmax(220px, 1fr); gap: 12px; margin-bottom: 12px; }
+    .empty-state { color: var(--muted); line-height: 1.45; padding: 18px 0; }
+    .brief-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 14px; }
+    .brief-headline { font-size: 18px; line-height: 1.35; margin: 0 0 10px; }
+    .compact-list { display: grid; gap: 8px; padding-left: 18px; margin: 0; color: #344054; line-height: 1.4; }
+    .table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .table th, .table td { text-align: left; border-bottom: 1px solid var(--line); padding: 8px 6px; vertical-align: top; }
+    .table th { color: var(--muted); font-size: 12px; }
+    .feed { display: grid; gap: 10px; }
+    .feed-item { border: 1px solid var(--line); border-radius: 8px; padding: 12px; background: #fff; }
+    .feed-item h3 { margin: 0 0 6px; font-size: 14px; }
     #answer { white-space: pre-wrap; line-height: 1.45; color: #344054; }
     canvas { width: 100%; height: 260px; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
     pre { white-space: pre-wrap; max-height: 220px; overflow: auto; background: #f7f9fb; padding: 10px; border-radius: 6px; }
     @media (max-width: 980px) {
       header { position: static; align-items: flex-start; flex-direction: column; }
-      .controls, .split, .kpis { grid-template-columns: 1fr; }
+      .controls, .split, .kpis, .article-tools, .brief-grid { grid-template-columns: 1fr; }
       main { padding: 16px; }
       .query-box { grid-template-columns: 1fr; }
     }
@@ -448,7 +743,6 @@ HTML = r"""<!doctype html>
       <label>Start date <input id="startDate" type="date"></label>
       <label>Search <input id="search" placeholder="brand, product, market, concern"></label>
       <label>Sentiment <select id="sentiment"><option value="">All</option><option>positive</option><option>neutral</option><option>negative</option></select></label>
-      <label>Source <select id="source"><option value="">All</option></select></label>
       <button id="refresh">Refresh data</button>
     </div>
   </header>
@@ -459,6 +753,18 @@ HTML = r"""<!doctype html>
       <div class="metric"><span>Avg sentiment</span><strong id="avgSentiment">0.00</strong></div>
       <div class="metric"><span>First article</span><strong id="minDate">-</strong></div>
       <div class="metric"><span>Latest article</span><strong id="maxDate">-</strong></div>
+    </section>
+
+    <section class="brief-grid">
+      <div class="panel">
+        <h2>Executive Brief</h2>
+        <p id="briefHeadline" class="brief-headline">Loading coverage brief...</p>
+        <ul id="briefBullets" class="compact-list"></ul>
+      </div>
+      <div class="panel">
+        <h2>Recommended Actions</h2>
+        <ul id="briefActions" class="compact-list"></ul>
+      </div>
     </section>
 
     <section class="split">
@@ -477,6 +783,39 @@ HTML = r"""<!doctype html>
       <div class="panel">
         <h2>Strategic Keywords</h2>
         <div id="keywords" class="keyword-list"></div>
+      </div>
+      <div class="panel">
+        <h2>Product Signals</h2>
+        <table class="table">
+          <thead><tr><th>Product</th><th>Mentions</th><th>Opp.</th><th>Risk</th></tr></thead>
+          <tbody id="productSignals"></tbody>
+        </table>
+      </div>
+      <div class="panel">
+        <h2>Impact Mix</h2>
+        <div id="impactBars" class="bars"></div>
+      </div>
+      <div class="panel">
+        <h2>Theme Clusters</h2>
+        <div id="themeBars" class="bars"></div>
+      </div>
+      <div class="panel">
+        <h2>Source Value Ranking</h2>
+        <table class="table">
+          <thead><tr><th>Source</th><th>Value</th><th>Rel.</th><th>Opp.</th></tr></thead>
+          <tbody id="sourceValue"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="split" style="margin-top:14px;">
+      <div class="panel">
+        <h2>PR Opportunity Feed</h2>
+        <div id="opportunityFeed" class="feed"></div>
+      </div>
+      <div class="panel">
+        <h2>Risk Monitor</h2>
+        <div id="riskFeed" class="feed"></div>
       </div>
     </section>
 
@@ -499,40 +838,76 @@ HTML = r"""<!doctype html>
 
     <section class="panel" style="margin-top:14px;">
       <h2>Articles</h2>
+      <div class="article-tools">
+        <label>Channel
+          <select id="channel"><option value="">Choose a channel</option></select>
+        </label>
+        <label>Find channel
+          <input id="channelSearch" list="channelSuggestions" placeholder="Start typing a channel name">
+          <datalist id="channelSuggestions"></datalist>
+        </label>
+      </div>
       <div id="articles"></div>
     </section>
   </main>
 
   <script>
-    const state = { overview: null, articles: [] };
+    const state = { overview: null, intelligence: null, articles: [], sources: [] };
     const $ = (id) => document.getElementById(id);
 
     $("startDate").value = "2026-01-01";
-    ["startDate", "search", "sentiment", "source"].forEach(id => {
+    ["startDate", "search", "sentiment"].forEach(id => {
       $(id).addEventListener("input", loadAll);
     });
+    $("channel").addEventListener("change", () => {
+      $("channelSearch").value = $("channel").value;
+      loadArticles();
+    });
+    $("channelSearch").addEventListener("input", handleChannelSearch);
     $("ask").addEventListener("click", ask);
     $("refresh").addEventListener("click", runPipeline);
     $("runFromDate").addEventListener("click", runPipeline);
 
     async function loadAll() {
-      const params = queryParams();
-      const [overview, articles] = await Promise.all([
-        fetch("/api/overview?" + params).then(r => r.json()),
-        fetch("/api/articles?" + params).then(r => r.json())
+      const overviewParams = overviewQueryParams();
+      const [overview, intelligence, sources] = await Promise.all([
+        fetch("/api/overview?" + overviewParams).then(r => r.json()),
+        fetch("/api/intelligence?" + overviewParams).then(r => r.json()),
+        fetch("/api/sources?" + overviewParams).then(r => r.json())
       ]);
       state.overview = overview;
-      state.articles = articles.articles;
+      state.intelligence = intelligence;
+      state.sources = sources.sources || [];
       renderOverview();
+      renderIntelligence();
+      renderSourceControls();
+      await loadArticles();
+    }
+
+    async function loadArticles() {
+      const channel = $("channel").value;
+      if (!channel) {
+        state.articles = [];
+        renderArticles();
+        return;
+      }
+
+      const articles = await fetch("/api/articles?" + articleQueryParams()).then(r => r.json());
+      state.articles = articles.articles || [];
       renderArticles();
     }
 
-    function queryParams() {
+    function overviewQueryParams() {
       const params = new URLSearchParams();
-      ["startDate", "search", "sentiment", "source"].forEach(id => {
-        const key = id === "startDate" ? "start_date" : id === "search" ? "q" : id;
-        if ($(id).value) params.set(key, $(id).value);
-      });
+      if ($("startDate").value) params.set("start_date", $("startDate").value);
+      return params.toString();
+    }
+
+    function articleQueryParams() {
+      const params = new URLSearchParams(overviewQueryParams());
+      if ($("search").value) params.set("q", $("search").value);
+      if ($("sentiment").value) params.set("sentiment", $("sentiment").value);
+      if ($("channel").value) params.set("source", $("channel").value);
       return params.toString();
     }
 
@@ -548,7 +923,57 @@ HTML = r"""<!doctype html>
       renderBars("sourceBars", state.overview.sources, "source", "count");
       renderKeywords();
       renderTimeline(state.overview.timeline || []);
-      updateSourceOptions(state.overview.sources || []);
+    }
+
+    function renderIntelligence() {
+      const intelligence = state.intelligence || {};
+      const brief = intelligence.brief || {};
+      $("briefHeadline").textContent = brief.headline || "No brief is available for the selected period.";
+      $("briefBullets").innerHTML = (brief.bullets || []).map(item => `<li>${escapeHtml(item)}</li>`).join("");
+      $("briefActions").innerHTML = (brief.actions || []).map(item => `<li>${escapeHtml(item)}</li>`).join("");
+
+      $("productSignals").innerHTML = (intelligence.products || []).slice(0, 8).map(row => `
+        <tr>
+          <td>${escapeHtml(row.product)}</td>
+          <td>${row.count || 0}</td>
+          <td>${score(row.opportunity)}</td>
+          <td>${score(row.risk)}</td>
+        </tr>
+      `).join("") || `<tr><td colspan="4">No product mentions detected.</td></tr>`;
+
+      renderBars("impactBars", intelligence.impacts || [], "label", "count");
+      renderBars("themeBars", intelligence.themes || [], "label", "count");
+
+      $("sourceValue").innerHTML = (intelligence.source_value || []).slice(0, 8).map(row => `
+        <tr>
+          <td>${escapeHtml(row.source)}</td>
+          <td>${score(row.value_score)}</td>
+          <td>${score(row.avg_relevance)}</td>
+          <td>${score(row.avg_opportunity)}</td>
+        </tr>
+      `).join("") || `<tr><td colspan="4">No source ranking available.</td></tr>`;
+
+      $("opportunityFeed").innerHTML = renderFeed(intelligence.opportunities || [], "No high-opportunity articles yet.");
+      $("riskFeed").innerHTML = renderFeed(intelligence.risks || [], "No elevated-risk articles detected.");
+    }
+
+    function renderFeed(rows, emptyText) {
+      if (!rows.length) return `<div class="empty-state">${escapeHtml(emptyText)}</div>`;
+      return rows.map(article => `
+        <article class="feed-item">
+          <h3><a href="${escapeHtml(article.url || "#")}" target="_blank" rel="noreferrer">${escapeHtml(article.title || "Untitled")}</a></h3>
+          <div class="meta">
+            <span>${escapeHtml(article.source || "unknown")}</span>
+            <span>${escapeHtml(article.published_date || "")}</span>
+            <span>${escapeHtml(article.impact_category || "")}</span>
+            <span>rel ${score(article.relevance_score)}</span>
+            <span>opp ${score(article.opportunity_score)}</span>
+            <span>risk ${score(article.risk_score)}</span>
+          </div>
+          <p class="summary">${escapeHtml(article.summary || "No summary available.")}</p>
+          <div class="keyword-list">${(article.product_mentions || []).map(product => `<span class="pill">${escapeHtml(product)}</span>`).join("")}</div>
+        </article>
+      `).join("");
     }
 
     function renderBars(id, rows, labelKey, valueKey) {
@@ -605,15 +1030,38 @@ HTML = r"""<!doctype html>
       ctx.fillText(rows[rows.length - 1].date || "", 780, 262);
     }
 
-    function updateSourceOptions(sources) {
-      const current = $("source").value;
-      $("source").innerHTML = `<option value="">All</option>` + sources.map(row =>
+    function renderSourceControls() {
+      const current = $("channel").value;
+      $("channel").innerHTML = `<option value="">Choose a channel</option>` + state.sources.map(row =>
         `<option value="${escapeHtml(row.source)}">${escapeHtml(row.source)}</option>`
       ).join("");
-      $("source").value = current;
+      $("channel").value = state.sources.some(row => row.source === current) ? current : "";
+      if (!$("channel").value) $("channelSearch").value = "";
+      $("channelSuggestions").innerHTML = state.sources.map(row =>
+        `<option value="${escapeHtml(row.source)}">${escapeHtml(row.count)} articles</option>`
+      ).join("");
+    }
+
+    function handleChannelSearch() {
+      const typed = $("channelSearch").value.trim().toLowerCase();
+      const exact = state.sources.find(row => row.source.toLowerCase() === typed);
+      if (exact) {
+        $("channel").value = exact.source;
+        loadArticles();
+      }
     }
 
     function renderArticles() {
+      if (!$("channel").value) {
+        $("articles").innerHTML = `<div class="empty-state">Choose a channel to view its articles.</div>`;
+        return;
+      }
+
+      if (!state.articles.length) {
+        $("articles").innerHTML = `<div class="empty-state">No articles match the current filters for ${escapeHtml($("channel").value)}.</div>`;
+        return;
+      }
+
       $("articles").innerHTML = state.articles.map(article => `
         <article class="article">
           <h3><a href="${escapeHtml(article.url || "#")}" target="_blank" rel="noreferrer">${escapeHtml(article.title || "Untitled")}</a></h3>
@@ -621,8 +1069,11 @@ HTML = r"""<!doctype html>
             <span>${escapeHtml(article.source || "unknown")}</span>
             <span>${escapeHtml(article.published_date || "")}</span>
             <span class="tag-${escapeHtml(article.sentiment_label || "unscored")}">${escapeHtml(article.sentiment_label || "unscored")} ${score(article.sentiment_score)}</span>
+            <span>${escapeHtml(article.impact_category || "")}</span>
+            <span>rel ${score(article.relevance_score)}</span>
           </div>
           <p class="summary">${escapeHtml(article.summary || "No summary available.")}</p>
+          <div class="keyword-list">${(article.product_mentions || []).map(product => `<span class="pill">${escapeHtml(product)}</span>`).join("")}</div>
           <div class="keyword-list">${(article.keywords || []).map(k => `<span class="pill">${escapeHtml(k)}</span>`).join("")}</div>
         </article>
       `).join("");

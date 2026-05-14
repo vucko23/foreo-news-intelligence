@@ -2,7 +2,7 @@
 
 This project scrapes news and editorial coverage about FOREO, stores the articles in SQLite, enriches them with keywords, summaries, sentiment, and business insights, and exposes the results through a lightweight dashboard.
 
-The scraper files live in `scrapers/`. The orchestrator discovers and runs them automatically. Do not edit scraper files unless you are working on a specific scraper.
+The scraper files live in three team folders: `harsh_scrapers/`, `jelena_scrapers/`, and `jakub_scrapers/`. The orchestrator discovers and runs `.py` files from all three folders automatically.
 
 ## Project Structure
 
@@ -11,10 +11,11 @@ The scraper files live in `scrapers/`. The orchestrator discovers and runs them 
 ├── orchestrator.py          # Runs all scrapers, saves articles, enriches data
 ├── dashboard.py             # Local business intelligence dashboard
 ├── enrichment.py            # Summary, keyword, sentiment, and insight enrichment
-├── scraped_data.db          # SQLite database
 ├── database/
 │   └── db.py                # DB setup and insert helpers
-├── scrapers/                # Production scrapers loaded by orchestrator.py
+├── harsh_scrapers/          # Harsh's production scrapers
+├── jelena_scrapers/         # Jelena's production scrapers
+├── jakub_scrapers/          # Jakub's production scrapers
 └── incomplete_scrappers/    # Draft/incomplete scrapers not loaded by orchestrator.py
 ```
 
@@ -37,6 +38,14 @@ Important columns:
 - `sentiment_score`
 - `sentiment_rationale`
 - `business_insights`
+- `product_mentions`
+- `relevance_score`
+- `impact_category`
+- `impact_rationale`
+- `opportunity_score`
+- `risk_score`
+- `theme_cluster`
+- `article_embedding`
 
 `url` is unique, so duplicate articles are ignored during insert.
 
@@ -49,10 +58,13 @@ Edit `.env`:
 ```env
 OLLAMA_URL=http://localhost:11434
 OLLAMA_MODEL=llama3.1
+OLLAMA_EMBEDDING_MODEL=nomic-embed-text
 ENRICHMENT_LIMIT=200
 ```
 
 If `OLLAMA_MODEL` is empty, the system uses local fallback logic. The fallback is useful for development, but Ollama will give better summaries and business insights.
+
+If `OLLAMA_EMBEDDING_MODEL` is set, article embeddings are stored during enrichment and dashboard Q&A uses vector similarity before generating an answer. If it is empty, Q&A falls back to local semantic keyword ranking.
 
 ## Run The Full Pipeline
 
@@ -107,7 +119,15 @@ The dashboard includes:
 - Sentiment mix
 - Top sources
 - Strategic keywords
-- Article-level summaries and sentiment
+- Executive brief and recommended actions
+- Product mention tracker
+- Business impact categories
+- Theme clusters
+- Source value ranking
+- PR opportunity feed
+- Risk monitor
+- Channel-based article browsing with channel search suggestions
+- Article-level summaries and sentiment for the selected channel
 - Q&A over the article database
 - A refresh button that runs `orchestrator.py` from the selected start date
 
@@ -115,10 +135,10 @@ The dashboard includes:
 
 The dashboard and enrichment layer use Python standard library modules.
 
-The scrapers may require packages such as:
+Install the Python dependencies:
 
 ```bash
-pip install beautifulsoup4 playwright
+pip install -r requirements.txt
 python3 -m playwright install chromium
 ```
 
@@ -126,6 +146,6 @@ Some scrapers may need additional packages depending on how they were written.
 
 ## Adding New Scrapers
 
-To add a new production scraper, place a `.py` file in `scrapers/` and implement the public `scrape(start_date, end_date, **kwargs)` function.
+To add a new production scraper, place a `.py` file in the correct team folder and implement the public `scrape(start_date, end_date, **kwargs)` function.
 
 Read [SCRAPER_INTEGRATION.md](SCRAPER_INTEGRATION.md) for the exact contract and template.

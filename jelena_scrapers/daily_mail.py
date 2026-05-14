@@ -1,0 +1,61 @@
+from __future__ import annotations
+
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+import feedparser
+
+
+DEFAULT_CONFIG = {
+    "query": "foreo",
+}
+
+
+def scrape(start_date: datetime, end_date: datetime, **kwargs) -> list[dict]:
+    rss_url = "https://news.google.com/rss/search?q=foreo+site:dailymail.co.uk&hl=en&gl=GB&ceid=GB:en"
+    
+    try:
+        feed = feedparser.parse(rss_url)
+        articles = []
+
+        for entry in feed.entries:
+            try:
+                pub_date = parsedate_to_datetime(entry.get("published", ""))
+                pub_date_naive = pub_date.replace(tzinfo=None)
+
+                if not (start_date <= pub_date_naive <= end_date):
+                    continue
+
+                url = entry.get("link", "")
+                if not url:
+                    continue
+
+                articles.append({
+                    "source": "daily_mail",
+                    "title": entry.get("title", ""),
+                    "url": url,
+                    "published_date": pub_date.isoformat(),
+                    "author": None,
+                    "content": entry.get("summary", "")[:3000],
+                    "summary": None,
+                    "keywords": [],
+                    "scraped_at": datetime.utcnow().isoformat(),
+                })
+
+            except Exception:
+                continue
+
+        return articles
+
+    except Exception:
+        return []
+
+
+if __name__ == "__main__":
+    import json
+
+    data = scrape(
+        start_date=datetime(2026, 1, 1),
+        end_date=datetime.utcnow(),
+    )
+
+    print(json.dumps(data, indent=2, ensure_ascii=False))
