@@ -215,15 +215,8 @@ Article:
         "format": "json"
     }
 
-    request = urllib.request.Request(
-        f"{ollama_url}/api/generate",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"}
-    )
-
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            data = json.loads(response.read().decode("utf-8"))
+        data = post_ollama_json(ollama_url, "generate", payload)
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Could not reach Ollama at {ollama_url}") from exc
 
@@ -236,17 +229,38 @@ def get_ollama_embedding(text, model, ollama_url):
         "model": model,
         "prompt": text
     }
-    request = urllib.request.Request(
-        f"{ollama_url}/api/embeddings",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"}
-    )
-
-    with urllib.request.urlopen(request, timeout=120) as response:
-        data = json.loads(response.read().decode("utf-8"))
+    data = post_ollama_json(ollama_url, "embeddings", payload)
 
     embedding = data.get("embedding") or []
     return embedding if isinstance(embedding, list) else []
+
+
+def post_ollama_json(ollama_url, endpoint, payload):
+    request = urllib.request.Request(
+        ollama_endpoint(ollama_url, endpoint),
+        data=json.dumps(payload).encode("utf-8"),
+        headers=ollama_headers()
+    )
+
+    with urllib.request.urlopen(request, timeout=120) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def ollama_headers():
+    headers = {"Content-Type": "application/json"}
+    api_key = load_env().get("OLLAMA_API_KEY", "").strip()
+
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    return headers
+
+
+def ollama_endpoint(ollama_url, endpoint):
+    base_url = ollama_url.rstrip("/")
+    if base_url.endswith("/api"):
+        return f"{base_url}/{endpoint}"
+    return f"{base_url}/api/{endpoint}"
 
 
 def normalize_enrichment(result, article):

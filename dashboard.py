@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from database.db import DB_NAME, init_db
-from enrichment import DEFAULT_OLLAMA_URL, article_text, get_ollama_embedding, load_env
+from enrichment import DEFAULT_OLLAMA_URL, article_text, get_ollama_embedding, load_env, post_ollama_json
 
 ROOT = Path(__file__).parent
 DB_PATH = ROOT / DB_NAME
@@ -346,8 +346,6 @@ def answer_question(body):
 
 
 def ask_ollama(question, rows, model, ollama_url):
-    import urllib.request
-
     context = "\n\n".join(
         f"Source {index + 1}: {row['title']} ({row['source']}, {row['published_date']})\n"
         f"Summary: {row.get('summary') or ''}\n"
@@ -364,13 +362,7 @@ Article context:
 {context}
 """
     payload = {"model": model, "prompt": prompt, "stream": False}
-    request = urllib.request.Request(
-        f"{ollama_url}/api/generate",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"}
-    )
-    with urllib.request.urlopen(request, timeout=120) as response:
-        return json.loads(response.read().decode("utf-8")).get("response", "").strip()
+    return post_ollama_json(ollama_url, "generate", payload).get("response", "").strip()
 
 
 def local_answer(question, rows):

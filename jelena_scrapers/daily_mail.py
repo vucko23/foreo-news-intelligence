@@ -12,7 +12,7 @@ DEFAULT_CONFIG = {
 
 def scrape(start_date: datetime, end_date: datetime, **kwargs) -> list[dict]:
     rss_url = "https://news.google.com/rss/search?q=foreo+site:dailymail.co.uk&hl=en&gl=GB&ceid=GB:en"
-    
+
     try:
         feed = feedparser.parse(rss_url)
         articles = []
@@ -52,7 +52,7 @@ def scrape(start_date: datetime, end_date: datetime, **kwargs) -> list[dict]:
 
 if __name__ == "__main__":
     import json
-
+    
     data = scrape(
         start_date=datetime(2026, 1, 1),
         end_date=datetime.utcnow(),
